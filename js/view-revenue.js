@@ -10,6 +10,7 @@ import {
   incomeItems, nextDeclaration, declarationAmounts, expectedIncome, sourceRate, normalizeRevenue,
   parseBankCsv, detectIncome, matchInvoice, projection, isMonth,
 } from './revenue.js';
+import { loadGis, getToken, listAccounts, listPayments, toEuros, mergeSameMonth, planPayments, applyPlan } from './adsense.js';
 
 const PREFS_KEY = 'edg.revenue.prefs.v1';
 function loadPrefs() { try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { return {}; } }
@@ -34,6 +35,7 @@ export function renderRevenue(root, { navigate }) {
         <p class="sub">AdSense and sponsor income, what to set aside for URSSAF, and what’s left.</p>
       </div>
       <div class="head-actions">
+        <button class="btn btn-ghost" data-act="adsense">${icons.refresh}<span>Sync AdSense</span></button>
         <button class="btn btn-ghost" data-act="import">${icons.upload}<span>Import CSV</span></button>
         <button class="btn btn-primary" data-act="add">${icons.plus}Add income</button>
       </div>
@@ -131,7 +133,8 @@ export function renderRevenue(root, { navigate }) {
         c.adsMissingCount ? `No AdSense recorded for ${esc(c.adsMissing)}.` : `Every month since ${esc(L(addMonths(c.start, -1)))} is in.`,
         c.adsMissingCount ? '<button type="button" class="btn btn-ghost btn-sm" data-act="import">Import YouTube CSV</button>' : ''),
       item(!c.adsEstimatedCount, 'Real AdSense payments',
-        c.adsEstimatedCount ? `${c.adsEstimatedCount} of ${c.adsReceivedCount} months still use YouTube’s estimates. Google’s actual payments usually differ by a few euros; add them (AdSense → Payments) for exact URSSAF figures.` : 'All AdSense months use the real paid amounts.'),
+        c.adsEstimatedCount ? `${c.adsEstimatedCount} of ${c.adsReceivedCount} months still use YouTube’s estimates. Google’s actual payments usually differ by a few euros; sync AdSense for exact URSSAF figures.` : 'All AdSense months use the real paid amounts.',
+        c.adsEstimatedCount ? '<button type="button" class="btn btn-ghost btn-sm" data-act="adsense">Sync AdSense</button>' : ''),
       item(!c.sponsorGapCount, 'Sponsor payments',
         c.sponsorGapCount ? `No bank statement or paid invoice covers ${esc(c.sponsorGaps)}. Any sponsor money from those months is missing.${st ? ` Imported so far: ${esc(st)}.` : ''}` : 'Every month since you registered is covered by a bank statement or a paid invoice.',
         c.sponsorGapCount ? '<button type="button" class="btn btn-ghost btn-sm" data-act="import">Import bank statement</button>' : ''),
@@ -174,7 +177,7 @@ export function renderRevenue(root, { navigate }) {
           <div class="decl-row decl-total"><span>Contributions to pay</span><span class="decl-amt"><b>≈ ${eur(a.contributions)}</b></span></div>
         </div>
         ${a.alreadyDeclared ? `<p class="fineprint">${eur(a.alreadyDeclared)} of AdSense received in this period isn’t included: you already declared it by month earned, before switching to month received.</p>` : ''}
-        ${a.estimated ? '<p class="warnbox small">These AdSense figures are YouTube estimates. Before you declare, replace them with what Google actually paid (AdSense → Payments).</p>' : ''}
+        ${a.estimated ? '<p class="warnbox small">These AdSense figures are YouTube estimates. Before you declare, <button type="button" class="link-btn" data-act="adsense">sync AdSense</button> to get what Google actually paid.</p>' : ''}
         <div class="btn-row">
           <button type="button" class="btn btn-soft btn-sm" data-act="declared" data-key="${esc(info.key)}">${icons.check}Mark ${esc(info.label)} as declared</button>
           <a class="link-btn" href="https://autoentrepreneur.urssaf.fr" target="_blank" rel="noopener">Open URSSAF</a>
@@ -463,6 +466,7 @@ export function renderRevenue(root, { navigate }) {
         break;
       }
       case 'import': importDialog(); break;
+      case 'adsense': adsenseDialog(); break;
       case 'declareAll': {
         const keys = periodsBefore(store.data, btn.dataset.key);
         const before = clone(store.data.settings.tax.declared);
@@ -880,4 +884,156 @@ async function importDialog() {
   if (invoicesPaid) parts.push(`${invoicesPaid} invoice${invoicesPaid === 1 ? '' : 's'} marked paid`);
   if (replaced) parts.push(`${replaced} AdSense estimate${replaced === 1 ? '' : 's'} replaced with the real amount`);
   toast(parts.join(' · ') || (period ? `No new payments. Statement ${fmtDate(period[0])} – ${fmtDate(period[1])} marked as checked.` : 'Nothing new to import'), { timeout: 7000 });
+}
+
+// ---------- AdSense sync ----------
+const ORIGIN = () => location.origin;
+
+async function adsenseSetup() {
+  const t = store.data.settings.tax;
+  const res = await modal({
+    title: 'Connect AdSense',
+    wide: true,
+    body: `
+      <p class="modal-text">The app reads your payments straight from Google, read-only. You need a free Google Cloud “client ID” once (about 10 minutes). It isn’t a password, so it’s fine to keep it in your data file.</p>
+      <ol class="steps">
+        <li>Go to <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud</a> and create a project (e.g. “Easily Distracted Invoices”). Use the Google account that owns your AdSense.</li>
+        <li><b>APIs & Services → Library</b> → search <b>AdSense Management API</b> → <b>Enable</b>.</li>
+        <li><b>Google Auth Platform</b> (or “OAuth consent screen”) → Get started → app name, your email → Audience: <b>External</b>. Leave it in <b>Testing</b> and add your own Gmail under <b>Test users</b>.</li>
+        <li><b>Data access → Add scopes</b> → tick <code>…/auth/adsense.readonly</code> → Save.</li>
+        <li><b>Clients → Create client</b> → type <b>Web application</b>. Under <b>Authorised JavaScript origins</b> add:
+          <div class="row"><code>${esc(ORIGIN())}</code><button type="button" class="icon-btn" data-copy-origin title="Copy">${icons.copy}</button></div>
+          ${location.hostname === 'localhost' ? '' : '<small class="field-hint">Add <code>http://localhost:8000</code> too if you run the app on your computer.</small>'}
+        </li>
+        <li>Create, then copy the <b>Client ID</b> (ends in <code>.apps.googleusercontent.com</code>) and paste it below.</li>
+      </ol>
+      ${field({ label: 'Google OAuth client ID', name: 'clientId', value: t.adsenseClientId || '', placeholder: '1234567890-abc….apps.googleusercontent.com', full: true })}
+      <p class="fineprint">When you sign in, Google will say the app isn’t verified. That’s expected for a private app only you use: click <b>Continue</b>.</p>`,
+    actions: [
+      { label: 'Cancel', value: null },
+      {
+        label: 'Save', kind: 'primary', submit: true,
+        validate: (el) => (/\.apps\.googleusercontent\.com$/.test(el.querySelector('[name=clientId]').value.trim()) ? '' : 'That doesn’t look like a client ID. It ends in .apps.googleusercontent.com'),
+        value: (el) => el.querySelector('[name=clientId]').value.trim(),
+      },
+    ],
+    onMount: (el) => {
+      el.querySelector('[data-copy-origin]')?.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(ORIGIN()); toast('Copied'); } catch { /* ignore */ }
+      });
+    },
+  });
+  if (!res) return false;
+  store.update((d) => { d.settings.tax.adsenseClientId = res; });
+  return true;
+}
+
+async function adsenseDialog() {
+  if (!store.data.settings.tax.adsenseClientId && !(await adsenseSetup())) return;
+  let plan = null;
+  let reopenSetup = false;
+  const choose = new Set();
+  const label = {
+    new: 'New', replace: 'Replaces estimate', update: 'Updated', same: 'Already in', before: 'Before registration',
+    differs: 'Different from yours', norate: 'No exchange rate',
+  };
+  const render = (el) => {
+    const out = el.querySelector('[data-role=result]');
+    const go = el.querySelector('[data-role=go]');
+    if (!plan) { go.hidden = true; return; }
+    const todo = plan.filter((p) => ['new', 'replace', 'update'].includes(p.action) || (p.action === 'differs' && choose.has(p.ref)));
+    const start = store.data.settings.tax.startMonth;
+    const shown = plan.filter((p) => !start || p.earned >= addMonths(start, -2)).slice().reverse();
+    out.innerHTML = plan.length ? `
+      <p class="modal-text">Google has <b>${plan.length}</b> payment${plan.length === 1 ? '' : 's'} on record. <b>${todo.length}</b> to save.</p>
+      <div class="imp-wrap"><table class="imp-table"><thead><tr><th>Paid</th><th>For</th><th class="num">Amount</th><th>In the app</th></tr></thead><tbody>
+        ${shown.map((p) => {
+          const done = p.action === 'same' || p.action === 'before' || p.action === 'norate' || (p.action === 'differs' && !choose.has(p.ref));
+          const money = p.eur == null ? esc(p.raw) : eur(p.eur);
+          const sub = p.currency !== 'EUR' ? `<small>${esc(p.raw)}${p.rate ? ` at ${p.rate}` : ''}</small>` : '';
+          const was = p.ex && ['replace', 'update', 'differs'].includes(p.action) ? `<small class="was">${p.action === 'replace' ? 'estimate' : 'yours'} ${eur(p.ex.amount)}</small>` : '';
+          const pick = p.action === 'differs' ? `<label class="check"><input type="checkbox" data-ref="${esc(p.ref)}" ${choose.has(p.ref) ? 'checked' : ''}> Use Google’s</label>` : '';
+          return `<tr class="${done ? 'done' : ''}"><td>${esc(fmtDate(p.date))}</td><td>${esc(monthLabel(p.earned))}</td><td class="num"><b>${money}</b>${sub}${was}</td><td>${esc(label[p.action])}${pick}</td></tr>`;
+        }).join('')}
+      </tbody></table></div>
+      <p class="fineprint">Each payment counts for URSSAF in the month Google paid it. If it reached your bank in a later month, click the amount on the Revenue table and change the date.${plan.some((p) => p.currency !== 'EUR') ? ' Payments in other currencies use the ECB rate for the payment day.' : ''}</p>`
+      : '<p class="modal-text">Google has no completed payments on this account yet.</p>';
+    go.hidden = false;
+    go.disabled = !todo.length;
+    go.textContent = todo.length ? `Save ${todo.length} payment${todo.length === 1 ? '' : 's'}` : 'Nothing new';
+  };
+  const fetchAll = async (el) => {
+    const status = el.querySelector('[data-role=status]');
+    const btn = el.querySelector('[data-act=signin]');
+    btn.disabled = true;
+    status.textContent = 'Waiting for Google…';
+    try {
+      const tax = store.data.settings.tax;
+      const tok = await getToken(tax.adsenseClientId);
+      status.textContent = 'Reading your payments…';
+      let account = tax.adsenseAccount;
+      if (!account) {
+        const accounts = await listAccounts(tok);
+        if (!accounts.length) throw new Error('No AdSense account on that Google account. Sign in with the one that owns your AdSense.');
+        account = accounts[0].name;
+        store.update((d) => { d.settings.tax.adsenseAccount = account; });
+      }
+      const payments = mergeSameMonth(await toEuros(await listPayments(tok, account)));
+      plan = planPayments(store.data, payments);
+      status.textContent = `Account ${account.replace('accounts/', '')}`;
+      btn.hidden = true;
+      render(el);
+    } catch (err) {
+      status.textContent = '';
+      btn.disabled = false;
+      btn.textContent = 'Try again';
+      el.querySelector('[data-role=result]').innerHTML = `<p class="warnbox small" role="alert">${esc(err.message || String(err))}</p>`;
+    }
+  };
+  const last = store.data.settings.tax.adsenseLastSync;
+  const res = await modal({
+    title: 'Sync AdSense payments',
+    wide: true,
+    body: `
+      <p class="modal-text">Reads what Google actually paid you (AdSense → Payments) and swaps out YouTube’s estimates. Read-only: nothing changes in AdSense.</p>
+      <div class="btn-row"><button type="button" class="btn btn-primary" data-act="signin">${icons.refresh}Sign in with Google</button><span class="muted" data-role="status">${last ? `Last synced ${esc(fmtDate(last.slice(0, 10)))}` : ''}</span></div>
+      <div data-role="result"></div>
+      <p class="fineprint"><button type="button" class="link-btn" data-act="setup">Change client ID</button></p>`,
+    actions: [
+      { label: 'Cancel', value: null },
+      { label: 'Save', value: 'go', kind: 'primary', submit: true },
+    ],
+    onMount: (el, { close }) => {
+      loadGis().catch(() => {}); // ready before the click, so the popup isn't blocked
+      const go = el.querySelector('.modal-foot .btn-primary');
+      go.dataset.role = 'go';
+      render(el);
+      el.querySelector('[data-act=signin]').addEventListener('click', () => fetchAll(el));
+      el.querySelector('[data-act=setup]').addEventListener('click', () => { reopenSetup = true; close(null); });
+      el.addEventListener('change', (ev) => {
+        const cb = ev.target.closest('input[data-ref]');
+        if (!cb) return;
+        if (cb.checked) choose.add(cb.dataset.ref); else choose.delete(cb.dataset.ref);
+        render(el);
+      });
+    },
+  });
+  if (reopenSetup) {
+    if (await adsenseSetup()) {
+      store.update((d) => { d.settings.tax.adsenseAccount = ''; });
+      adsenseDialog();
+    }
+    return;
+  }
+  if (res !== 'go' || !plan) return;
+  let counts;
+  store.update((d) => {
+    counts = applyPlan(d, plan, choose);
+    d.settings.tax.adsenseLastSync = new Date().toISOString();
+  });
+  const parts = [];
+  if (counts.added) parts.push(`${counts.added} added`);
+  if (counts.replaced) parts.push(`${counts.replaced} estimate${counts.replaced === 1 ? '' : 's'} replaced`);
+  if (counts.updated) parts.push(`${counts.updated} updated`);
+  toast(parts.length ? `AdSense: ${parts.join(' · ')}` : 'AdSense is up to date', { timeout: 6000 });
 }
