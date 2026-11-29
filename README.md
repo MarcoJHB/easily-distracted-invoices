@@ -85,6 +85,7 @@ The **Revenue** page tracks money coming in and what to set aside for URSSAF.
 - **When received / When earned:** URSSAF counts money on the day it reaches your bank. AdSense earned in a month usually lands around the 21st of the next month.
 - **URSSAF declaration helper:** the next period to declare, its deadline, and the exact amounts (whole euros) for the BIC and BNC boxes, with copy buttons. Tick a period off as declared.
 - **Limits:** the VAT exemption threshold (€37,500 / €41,250) and the micro ceiling (€83,600), with a projection for the year.
+- **Sync AdSense:** reads the payments Google actually made (AdSense → Payments) through the AdSense Management API, read-only, and replaces YouTube's estimates. Each payment counts as received on the day Google paid it, for the month before (Google pays a month's earnings around the 21st of the next month). If Google paid in another currency, the ECB rate for that day is used. If you typed a different figure in yourself, you choose which one to keep. See [AdSense sync setup](#adsense-sync-setup).
 - **Import YouTube revenue:** drop the CSV from YouTube Studio (Analytics → Revenue → Advanced mode → by month → export). Each month becomes an AdSense estimate. Months that already hold a real paid amount are left alone.
 - **Year filter:** 2026, 2025… or Lifetime, starting from the month you registered (Settings → Tax & URSSAF).
 - **What's missing:** lists months with no AdSense, months not covered by a bank statement, estimates still waiting for the real payment, and gaps in your invoice numbers.
@@ -92,6 +93,18 @@ The **Revenue** page tracks money coming in and what to set aside for URSSAF.
 - **Rates:** in Settings → Tax & URSSAF. The 2026 defaults are BNC 25.6% + 0.2% CFP and BIC services 21.2% + 0.1% CFP, with an optional versement libératoire (2.2% / 1.7%).
 
 Paid invoices count as sponsor income automatically, so only add sponsor payments by hand when there's no invoice in the app.
+
+## AdSense sync setup
+
+One-off, about 10 minutes. The app walks you through it the first time you click **Sync AdSense**.
+
+1. In [Google Cloud](https://console.cloud.google.com/projectcreate), create a project with the Google account that owns your AdSense.
+2. **APIs & Services → Library** → **AdSense Management API** → **Enable**.
+3. **Google Auth Platform** (OAuth consent screen) → External → leave it in **Testing** and add yourself as a **test user**. Add the scope `https://www.googleapis.com/auth/adsense.readonly`.
+4. **Clients → Create client → Web application**. Under **Authorised JavaScript origins**, add the address of the app (e.g. `https://marcojhb.github.io`), plus `http://localhost:8000` if you also run it locally.
+5. Paste the **Client ID** into the app. It's stored in your private data file. It isn't a secret: it only works from the origins you listed, and only after you sign in.
+
+Sign-in uses Google's own popup. The access token lasts an hour, stays in the page's memory, and is never saved. Google will show an "unverified app" warning because the app is only for you; click **Continue**.
 
 ## Files
 
@@ -106,6 +119,7 @@ js/rates.js                ECB exchange rates (Frankfurter)
 js/invoice.js              invoice template, PDF + print, file names
 js/invoice-actions.js      paid / reminders / duplicate / delete
 js/revenue.js              revenue maths, URSSAF periods, bank CSV parsing
+js/adsense.js              AdSense payments via Google sign-in + AdSense API
 js/view-*.js               the screens
 js/signature.js            signature upload clean-up + drawing pad
 vendor/html2pdf.bundle.min.js   PDF generation (MIT)
