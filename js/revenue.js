@@ -31,7 +31,6 @@ export function defaultTaxSettings() {
     bankStatements: [], // [{ from, to }] date ranges covered by imported bank statements
     earnedBasisUntil: '', // YYYY-MM: AdSense earned up to this month was already declared by month earned
     declarations: {}, // what you actually declared: { "2026-08": { ca: 1471, contributions: 367 } }
-    adsenseClientId: '', // Google OAuth client ID (web) for syncing AdSense payments; not a secret
     adsenseAccount: '', // "accounts/pub-…", picked on first sync
     adsenseLastSync: '', // ISO timestamp
   };
