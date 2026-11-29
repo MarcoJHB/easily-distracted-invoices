@@ -1,41 +1,28 @@
 # Easily Distracted Invoices
 
-A small, private invoicing dashboard for **Easily Distracted Games**. It tracks sponsor campaigns from *new* → *waiting for payment* → *paid*, makes PDF invoices in the house style, and keeps everything in a **private GitHub repo** that only you can read.
-
-The month-to-month revenue dashboard (AdSense + sponsors + other income) is the next phase. The data file already has a slot for it.
+A small, private invoicing dashboard for **Easily Distracted Games**. It tracks sponsor campaigns from *new* → *waiting for payment* → *paid*, makes PDF invoices in the house style, tracks revenue and URSSAF contributions, and keeps everything in **your own Google Drive**. You sign in with Google.
 
 ## How it stays private
 
-There are two repos:
+You sign in with Google. Your data is one file, `Easily Distracted Invoices – data.json`, in **your own Google Drive**. The app asks only for Google's `drive.file` permission, so it can see the files it created and nothing else in your Drive. The same sign-in can read your AdSense payments (read-only).
 
-| Repo | What's in it | Visibility |
-|---|---|---|
-| `easily-distracted-invoices` (this code) | The app. **No personal data at all.** | Public or private |
-| `invoice-data` | One file, `data/ledger.json`: your details, bank, clients, invoices | **Private** |
+The app runs entirely in your browser. There's no server: the page talks straight to Google. Anyone else who opens the app's address just sees the sign-in screen, with nothing behind it.
 
-The app runs entirely in your browser. When you open it on a new device, you paste a GitHub token that can only read/write the `invoice-data` repo. The token stays in that browser. Anyone else who finds the app's URL just sees the "Connect" screen, with nothing behind it.
+Google sign-ins in the browser last about an hour. When yours runs out, the sidebar shows **Not syncing · Sign in**. Your edits are kept on the device and saved as soon as you sign in again.
 
-## Setup (about 10 minutes)
+**Older setup: a private GitHub repo.** Still supported under "Use a GitHub repo instead" on the sign-in screen. If you're on it, **Settings → Data & sync → Move to Google Drive** copies everything across and leaves the repo untouched as a backup.
 
-### 1. Create the private data repo
-1. On GitHub: **New repository** → name it `invoice-data` → **Private** → tick **Add a README** → Create.
-2. *(Optional)* Upload `starter-ledger.json` into a `data` folder as `data/ledger.json`. Or skip this and load the starter file from the Connect screen instead.
+## Setup
 
-### 2. Create a token
-1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
-2. **Repository access:** Only select repositories → `invoice-data`.
-3. **Permissions → Repository permissions → Contents:** Read and write. Leave everything else as is.
-4. Set an expiry (a year is fine) → Generate → copy it (it starts with `github_pat_`).
+Google Cloud project `easily-distracted-invoices` (account that owns the AdSense):
 
-### 3. Put the app online
-Pick one:
+1. **APIs:** Google Drive API and AdSense Management API enabled.
+2. **Google Auth Platform:** External, in **Testing**, with you as a test user. Scopes: `drive.file`, `adsense.readonly`, `openid`, `email`.
+3. **Client:** Web application, authorised JavaScript origins `https://marcojhb.github.io` and `http://localhost:8000`. Its client ID is in `js/google.js`. It isn't a secret: it only works from those origins, and only for test users.
 
-- **GitHub Pages (simplest):** push this folder to a repo, then **Settings → Pages → Deploy from branch → `main` / root**. On a free GitHub plan Pages only works for **public** repos. That's fine here, because this repo has no data in it. On GitHub Pro, a private repo works too.
-- **Cloudflare Pages or Netlify (free, private repo OK):** connect the repo, no build command, output directory `/`.
+Because the app stays in Testing, Google shows an "unverified app" screen at sign-in. Click **Continue**.
 
-Then open the site → enter your username, `invoice-data`, and the token → **Connect**. On the first connect, pick `starter-ledger.json` under "Load a starter or backup file" to pre-fill your details, clients and past invoices.
-
-> To run it on your computer instead: `python3 -m http.server 8000` in this folder, then open http://localhost:8000. Opening `index.html` directly from disk won't work, because browsers block modules on `file://`.
+To run it on your computer: `python3 -m http.server 8000` in this folder, then open http://localhost:8000.
 
 ## What it does
 
@@ -85,7 +72,7 @@ The **Revenue** page tracks money coming in and what to set aside for URSSAF.
 - **When received / When earned:** URSSAF counts money on the day it reaches your bank. AdSense earned in a month usually lands around the 21st of the next month.
 - **URSSAF declaration helper:** the next period to declare, its deadline, and the exact amounts (whole euros) for the BIC and BNC boxes, with copy buttons. Tick a period off as declared.
 - **Limits:** the VAT exemption threshold (€37,500 / €41,250) and the micro ceiling (€83,600), with a projection for the year.
-- **Sync AdSense:** reads the payments Google actually made (AdSense → Payments) through the AdSense Management API, read-only, and replaces YouTube's estimates. Each payment counts as received on the day Google paid it, for the month before (Google pays a month's earnings around the 21st of the next month). If Google paid in another currency, the ECB rate for that day is used. If you typed a different figure in yourself, you choose which one to keep. See [AdSense sync setup](#adsense-sync-setup).
+- **Sync AdSense:** reads the payments Google actually made (AdSense → Payments) through the AdSense Management API, read-only, and replaces YouTube's estimates. Each payment counts as received on the day Google paid it, for the month before (Google pays a month's earnings around the 21st of the next month). If Google paid in another currency, the ECB rate for that day is used. If you typed a different figure in yourself, you choose which one to keep. It uses your Google sign-in; the first time, Google may ask you to allow AdSense access.
 - **Import YouTube revenue:** drop the CSV from YouTube Studio (Analytics → Revenue → Advanced mode → by month → export). Each month becomes an AdSense estimate. Months that already hold a real paid amount are left alone.
 - **Year filter:** 2026, 2025… or Lifetime, starting from the month you registered (Settings → Tax & URSSAF).
 - **What's missing:** lists months with no AdSense, months not covered by a bank statement, estimates still waiting for the real payment, and gaps in your invoice numbers.
@@ -94,18 +81,6 @@ The **Revenue** page tracks money coming in and what to set aside for URSSAF.
 
 Paid invoices count as sponsor income automatically, so only add sponsor payments by hand when there's no invoice in the app.
 
-## AdSense sync setup
-
-One-off, about 10 minutes. The app walks you through it the first time you click **Sync AdSense**.
-
-1. In [Google Cloud](https://console.cloud.google.com/projectcreate), create a project with the Google account that owns your AdSense.
-2. **APIs & Services → Library** → **AdSense Management API** → **Enable**.
-3. **Google Auth Platform** (OAuth consent screen) → External → leave it in **Testing** and add yourself as a **test user**. Add the scope `https://www.googleapis.com/auth/adsense.readonly`.
-4. **Clients → Create client → Web application**. Under **Authorised JavaScript origins**, add the address of the app (e.g. `https://marcojhb.github.io`), plus `http://localhost:8000` if you also run it locally.
-5. Paste the **Client ID** into the app. It's stored in your private data file. It isn't a secret: it only works from the origins you listed, and only after you sign in.
-
-Sign-in uses Google's own popup. The access token lasts an hour, stays in the page's memory, and is never saved. Google will show an "unverified app" warning because the app is only for you; click **Continue**.
-
 ## Files
 
 ```
@@ -113,8 +88,10 @@ index.html                 app shell
 css/styles.css             app styles (white + greens)
 css/invoice.css            the printable A4 invoice
 js/app.js                  routing, connect screen, sync status
-js/store.js                data model, GitHub sync, offline cache
-js/github.js               GitHub Contents API
+js/store.js                data model, sync (Google Drive or GitHub), offline cache
+js/google.js               Google sign-in (token kept for about an hour)
+js/gdrive.js               Google Drive file storage
+js/github.js               GitHub Contents API (older setup + moving data over)
 js/rates.js                ECB exchange rates (Frankfurter)
 js/invoice.js              invoice template, PDF + print, file names
 js/invoice-actions.js      paid / reminders / duplicate / delete

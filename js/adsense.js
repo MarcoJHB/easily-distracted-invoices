@@ -1,68 +1,12 @@
-// AdSense payments straight from Google (AdSense Management API v2).
-// Sign-in happens in the browser with Google Identity Services: you get a short-lived,
-// read-only token that stays in memory and is never saved or sent anywhere but Google.
-// Nothing here touches the DOM except the Google sign-in popup.
+// AdSense payments straight from Google (AdSense Management API v2), read-only.
+// Uses the app's Google sign-in (google.js). No DOM in here.
 
 import { round2, parseNumber, uid } from './util.js';
 import { addMonths, monthOf, normalizeRevenue } from './revenue.js';
 import { getRate } from './rates.js';
+import { dropToken } from './google.js';
 
-const GIS_SRC = 'https://accounts.google.com/gsi/client';
 const API = 'https://adsense.googleapis.com/v2';
-export const ADSENSE_SCOPE = 'https://www.googleapis.com/auth/adsense.readonly';
-
-let gisPromise = null;
-let token = null; // { value, expires, clientId }
-
-export function loadGis() {
-  if (window.google?.accounts?.oauth2) return Promise.resolve();
-  if (gisPromise) return gisPromise;
-  gisPromise = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = GIS_SRC;
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => { gisPromise = null; reject(new Error('Couldn’t load Google sign-in. Check your connection or ad blocker.')); };
-    document.head.appendChild(s);
-  });
-  return gisPromise;
-}
-
-// Opens Google's popup (only the first time per hour) and returns an access token.
-export async function getToken(clientId) {
-  if (!clientId) throw new Error('Add your Google OAuth client ID first.');
-  if (token && token.clientId === clientId && token.expires > Date.now() + 60000) return token.value;
-  await loadGis();
-  return new Promise((resolve, reject) => {
-    const client = window.google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: ADSENSE_SCOPE,
-      callback: (resp) => {
-        if (resp.error) { reject(new Error(`Google sign-in failed: ${resp.error_description || resp.error}`)); return; }
-        if (!window.google.accounts.oauth2.hasGrantedAllScopes(resp, ADSENSE_SCOPE)) {
-          reject(new Error('You need to tick “See your AdSense data” on Google’s screen.'));
-          return;
-        }
-        token = { value: resp.access_token, expires: Date.now() + (Number(resp.expires_in) || 3600) * 1000, clientId };
-        resolve(token.value);
-      },
-      error_callback: (err) => {
-        const why = err?.type === 'popup_closed' ? 'The Google window was closed.'
-          : err?.type === 'popup_failed_to_open' ? 'Your browser blocked the Google popup. Allow popups for this site and try again.'
-            : `Google sign-in failed (${err?.type || 'unknown'}).`;
-        reject(new Error(why));
-      },
-    });
-    client.requestAccessToken();
-  });
-}
-
-export function forgetToken() {
-  if (token && window.google?.accounts?.oauth2) {
-    try { window.google.accounts.oauth2.revoke(token.value, () => {}); } catch { /* ignore */ }
-  }
-  token = null;
-}
 
 async function api(path, accessToken) {
   let res;
@@ -74,7 +18,7 @@ async function api(path, accessToken) {
   if (!res.ok) {
     let msg = '';
     try { msg = (await res.json())?.error?.message || ''; } catch { /* ignore */ }
-    if (res.status === 401) token = null;
+    if (res.status === 401) dropToken();
     if (res.status === 403 && /has not been used|disabled/i.test(msg)) throw new Error('The AdSense Management API isn’t switched on in your Google Cloud project. Enable it (APIs & Services → Library → “AdSense Management API”) and try again.');
     if (res.status === 403) throw new Error(`Google refused access to AdSense: ${msg || 'check you signed in with the Google account that owns your AdSense'}.`);
     throw new Error(`AdSense API error ${res.status}${msg ? `: ${msg}` : ''}`);

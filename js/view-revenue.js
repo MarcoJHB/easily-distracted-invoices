@@ -10,7 +10,8 @@ import {
   incomeItems, nextDeclaration, declarationAmounts, expectedIncome, sourceRate, normalizeRevenue,
   parseBankCsv, detectIncome, matchInvoice, projection, isMonth,
 } from './revenue.js';
-import { loadGis, getToken, listAccounts, listPayments, toEuros, mergeSameMonth, planPayments, applyPlan } from './adsense.js';
+import { listAccounts, listPayments, toEuros, mergeSameMonth, planPayments, applyPlan } from './adsense.js';
+import { loadGis, tokenNow, signIn, currentEmail, SCOPES } from './google.js';
 
 const PREFS_KEY = 'edg.revenue.prefs.v1';
 function loadPrefs() { try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { return {}; } }
@@ -887,51 +888,8 @@ async function importDialog() {
 }
 
 // ---------- AdSense sync ----------
-const ORIGIN = () => location.origin;
-
-async function adsenseSetup() {
-  const t = store.data.settings.tax;
-  const res = await modal({
-    title: 'Connect AdSense',
-    wide: true,
-    body: `
-      <p class="modal-text">The app reads your payments straight from Google, read-only. You need a free Google Cloud “client ID” once (about 10 minutes). It isn’t a password, so it’s fine to keep it in your data file.</p>
-      <ol class="steps">
-        <li>Go to <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud</a> and create a project (e.g. “Easily Distracted Invoices”). Use the Google account that owns your AdSense.</li>
-        <li><b>APIs & Services → Library</b> → search <b>AdSense Management API</b> → <b>Enable</b>.</li>
-        <li><b>Google Auth Platform</b> (or “OAuth consent screen”) → Get started → app name, your email → Audience: <b>External</b>. Leave it in <b>Testing</b> and add your own Gmail under <b>Test users</b>.</li>
-        <li><b>Data access → Add scopes</b> → tick <code>…/auth/adsense.readonly</code> → Save.</li>
-        <li><b>Clients → Create client</b> → type <b>Web application</b>. Under <b>Authorised JavaScript origins</b> add:
-          <div class="row"><code>${esc(ORIGIN())}</code><button type="button" class="icon-btn" data-copy-origin title="Copy">${icons.copy}</button></div>
-          ${location.hostname === 'localhost' ? '' : '<small class="field-hint">Add <code>http://localhost:8000</code> too if you run the app on your computer.</small>'}
-        </li>
-        <li>Create, then copy the <b>Client ID</b> (ends in <code>.apps.googleusercontent.com</code>) and paste it below.</li>
-      </ol>
-      ${field({ label: 'Google OAuth client ID', name: 'clientId', value: t.adsenseClientId || '', placeholder: '1234567890-abc….apps.googleusercontent.com', full: true })}
-      <p class="fineprint">When you sign in, Google will say the app isn’t verified. That’s expected for a private app only you use: click <b>Continue</b>.</p>`,
-    actions: [
-      { label: 'Cancel', value: null },
-      {
-        label: 'Save', kind: 'primary', submit: true,
-        validate: (el) => (/\.apps\.googleusercontent\.com$/.test(el.querySelector('[name=clientId]').value.trim()) ? '' : 'That doesn’t look like a client ID. It ends in .apps.googleusercontent.com'),
-        value: (el) => el.querySelector('[name=clientId]').value.trim(),
-      },
-    ],
-    onMount: (el) => {
-      el.querySelector('[data-copy-origin]')?.addEventListener('click', async () => {
-        try { await navigator.clipboard.writeText(ORIGIN()); toast('Copied'); } catch { /* ignore */ }
-      });
-    },
-  });
-  if (!res) return false;
-  store.update((d) => { d.settings.tax.adsenseClientId = res; });
-  return true;
-}
-
 async function adsenseDialog() {
-  if (!store.data.settings.tax.adsenseClientId && !(await adsenseSetup())) return;
   let plan = null;
-  let reopenSetup = false;
   const choose = new Set();
   const label = {
     new: 'New', replace: 'Replaces estimate', update: 'Updated', same: 'Already in', before: 'Before registration',
@@ -962,14 +920,19 @@ async function adsenseDialog() {
     go.disabled = !todo.length;
     go.textContent = todo.length ? `Save ${todo.length} payment${todo.length === 1 ? '' : 's'}` : 'Nothing new';
   };
-  const fetchAll = async (el) => {
+  const fetchAll = async (el, interactive) => {
     const status = el.querySelector('[data-role=status]');
     const btn = el.querySelector('[data-act=signin]');
     btn.disabled = true;
-    status.textContent = 'Waiting for Google…';
+    status.textContent = interactive ? 'Waiting for Google…' : 'Reading your payments…';
     try {
       const tax = store.data.settings.tax;
-      const tok = await getToken(tax.adsenseClientId);
+      let tok;
+      try {
+        tok = tokenNow([SCOPES.adsense]);
+      } catch {
+        tok = (await signIn({ hint: store.conn?.email || currentEmail(), scopes: [SCOPES.adsense, SCOPES.email, 'openid'] })).value;
+      }
       status.textContent = 'Reading your payments…';
       let account = tax.adsenseAccount;
       if (!account) {
@@ -998,18 +961,19 @@ async function adsenseDialog() {
       <p class="modal-text">Reads what Google actually paid you (AdSense → Payments) and swaps out YouTube’s estimates. Read-only: nothing changes in AdSense.</p>
       <div class="btn-row"><button type="button" class="btn btn-primary" data-act="signin">${icons.refresh}Sign in with Google</button><span class="muted" data-role="status">${last ? `Last synced ${esc(fmtDate(last.slice(0, 10)))}` : ''}</span></div>
       <div data-role="result"></div>
-      <p class="fineprint"><button type="button" class="link-btn" data-act="setup">Change client ID</button></p>`,
+      <p class="fineprint">Sign in with the Google account that owns your AdSense.</p>`,
     actions: [
       { label: 'Cancel', value: null },
       { label: 'Save', value: 'go', kind: 'primary', submit: true },
     ],
-    onMount: (el, { close }) => {
+    onMount: (el) => {
       loadGis().catch(() => {}); // ready before the click, so the popup isn't blocked
       const go = el.querySelector('.modal-foot .btn-primary');
       go.dataset.role = 'go';
       render(el);
-      el.querySelector('[data-act=signin]').addEventListener('click', () => fetchAll(el));
-      el.querySelector('[data-act=setup]').addEventListener('click', () => { reopenSetup = true; close(null); });
+      el.querySelector('[data-act=signin]').addEventListener('click', () => fetchAll(el, true));
+      // already signed in with AdSense access: read straight away
+      try { tokenNow([SCOPES.adsense]); fetchAll(el, false); } catch { /* wait for the click */ }
       el.addEventListener('change', (ev) => {
         const cb = ev.target.closest('input[data-ref]');
         if (!cb) return;
@@ -1018,13 +982,6 @@ async function adsenseDialog() {
       });
     },
   });
-  if (reopenSetup) {
-    if (await adsenseSetup()) {
-      store.update((d) => { d.settings.tax.adsenseAccount = ''; });
-      adsenseDialog();
-    }
-    return;
-  }
   if (res !== 'go' || !plan) return;
   let counts;
   store.update((d) => {

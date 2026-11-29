@@ -6,6 +6,8 @@ import {
 import { icons, toast, confirmDialog, field, modal } from './ui.js';
 import { processUpload, createPad } from './signature.js';
 import { FILE_TOKENS, buildFileName } from './invoice.js';
+import { signIn, dropToken } from './google.js';
+import { findFile, FILE_NAME } from './gdrive.js';
 
 const SECTIONS = [
   ['business', 'Your details'],
@@ -258,7 +260,22 @@ export function renderSettings(root, { navigate, section = 'business' }) {
       return `
       <section class="card">
         <h2>Where your data lives</h2>
-        ${c.mode === 'github' ? `
+        ${c.mode === 'drive' ? `
+          <dl class="kv">
+            <div><dt>Google account</dt><dd>${esc(c.email || 'Signed in')}</dd></div>
+            <div><dt>File</dt><dd>${c.fileId ? `<a href="https://drive.google.com/file/d/${esc(c.fileId)}/view" target="_blank" rel="noopener">${esc(FILE_NAME)}</a>` : esc(FILE_NAME)} in your Google Drive</dd></div>
+            <div><dt>Status</dt><dd data-role="syncstate">${esc(store.sync.message)}</dd></div>
+          </dl>
+          <p class="fineprint">The app can only see files it created in your Drive. Don’t edit the file by hand. Moving or renaming it is fine.</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-soft" data-act="syncnow">${icons.refresh}Sync now</button>
+            <button type="button" class="btn btn-ghost" data-act="gsignin">Sign in again</button>
+            <button type="button" class="btn btn-ghost" data-act="disconnect">Sign out on this device</button>
+          </div>` : c.mode === 'github' ? `
+          <div class="move-box">
+            <p><b>Switch to Google sign-in.</b> Move your data to your own Google Drive, then sign in with Google on any device. No more tokens. Your GitHub repo stays as it is, as a backup.</p>
+            <button type="button" class="btn btn-primary" data-act="todrive">${icons.cloud}Move to Google Drive</button>
+          </div>
           <dl class="kv">
             <div><dt>Repository</dt><dd><code>${esc(c.owner)}/${esc(c.repo)}</code> ${c.repoIsPrivate === false ? '<span class="pill st-overdue"><i></i>Public!</span>' : '<span class="pill st-paid"><i></i>Private</span>'}</dd></div>
             <div><dt>File</dt><dd><code>${esc(c.path)}</code> on <code>${esc(c.branch)}</code></dd></div>
@@ -270,8 +287,8 @@ export function renderSettings(root, { navigate, section = 'business' }) {
             <button type="button" class="btn btn-ghost" data-act="token">Replace token</button>
             <button type="button" class="btn btn-ghost" data-act="disconnect">Sign out on this device</button>
           </div>` : `
-          <p>Data is saved in <b>this browser only</b>. Connect a private GitHub repo to use it on every device.</p>
-          <div class="btn-row"><button type="button" class="btn btn-primary" data-act="disconnect">${icons.cloud}Connect GitHub</button></div>`}
+          <p>Data is saved in <b>this browser only</b>. Sign in with Google to keep it in your Google Drive and use it on every device.</p>
+          <div class="btn-row"><button type="button" class="btn btn-primary" data-act="todrive">${icons.cloud}Move to Google Drive</button></div>`}
       </section>
       <section class="card">
         <h2>Backups</h2>
@@ -446,6 +463,46 @@ export function renderSettings(root, { navigate, section = 'business' }) {
         await store.pull();
         toast(store.sync.message);
       }
+      if (act === 'gsignin') {
+        try {
+          await store.signIn();
+          toast(store.sync.message || 'Signed in');
+        } catch (err) {
+          toast(err.message || String(err), { type: 'error', timeout: 8000 });
+        }
+      }
+      if (act === 'todrive') {
+        const btn = e.target.closest('[data-act]');
+        btn.disabled = true;
+        try {
+          if (store.remote && store.dirty) await store.pushNow(); // GitHub gets the latest first, as the backup
+          const data = JSON.parse(JSON.stringify(store.data));
+          const t = await signIn();
+          const existing = await findFile();
+          let overwrite = false;
+          if (existing) {
+            const choice = await modal({
+              title: 'Your Drive already has invoice data',
+              body: '<p class="modal-text">There’s already a data file from this app in your Google Drive. Which one do you want to keep?</p>',
+              actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Use the one in Drive', value: 'drive' },
+                { label: 'Replace it with this device’s data', value: 'replace', kind: 'primary' },
+              ],
+            });
+            if (!choice) { btn.disabled = false; return; }
+            overwrite = choice === 'replace';
+          }
+          await store.connect({ mode: 'drive', email: t.email, fileId: existing || null }, { firstData: data });
+          if (overwrite) store.replaceAll(data);
+          try { localStorage.setItem('edg.lastRepo', JSON.stringify({ ...(JSON.parse(localStorage.getItem('edg.lastRepo') || '{}')), email: t.email })); } catch { /* ignore */ }
+          try { sessionStorage.setItem('edg.flash', 'Done. Your data is in Google Drive now. On your other devices, sign out and choose “Continue with Google”.'); } catch { /* ignore */ }
+          location.reload();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message || String(err), { type: 'error', timeout: 9000 });
+        }
+      }
       if (act === 'token') {
         const res = await modal({
           title: 'Replace access token',
@@ -473,9 +530,14 @@ export function renderSettings(root, { navigate, section = 'business' }) {
         downloadBlob(blob, `invoices-backup-${todayISO()}.json`);
       }
       if (act === 'disconnect') {
-        if (store.conn?.mode === 'github' && store.dirty) {
-          const ok = await confirmDialog('Some changes haven’t reached GitHub yet and will be lost on this device. Sign out anyway?', { title: 'Unsynced changes', ok: 'Sign out', danger: true });
+        if (store.remote && store.dirty) {
+          const ok = await confirmDialog(`Some changes haven’t reached ${store.place} yet and will be lost on this device. Sign out anyway?`, { title: 'Unsynced changes', ok: 'Sign out', danger: true });
           if (!ok) return;
+          if (store.conn.mode === 'drive') dropToken();
+        } else if (store.conn?.mode === 'drive') {
+          const ok = await confirmDialog('This signs you out of Google here and removes the cached copy from this browser. Your data stays safe in your Google Drive.', { title: 'Sign out on this device', ok: 'Sign out' });
+          if (!ok) return;
+          dropToken();
         } else if (store.conn?.mode === 'github') {
           const ok = await confirmDialog('This removes your GitHub token and the cached copy from this browser. Your data stays safe on GitHub.', { title: 'Sign out on this device', ok: 'Sign out' });
           if (!ok) return;

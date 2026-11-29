@@ -8,6 +8,9 @@ import { renderClients } from './view-clients.js';
 import { renderSettings } from './view-settings.js';
 import { renderRevenue } from './view-revenue.js';
 import { getRate } from './rates.js';
+import { signIn, loadGis } from './google.js';
+import { findFile } from './gdrive.js';
+import { loadFile as loadGitHubFile, checkRepo } from './github.js';
 
 const app = document.getElementById('app');
 let cleanup = null;
@@ -28,13 +31,16 @@ function renderConnect(error = '') {
       <div class="connect-card">
         <img src="assets/logo.png" alt="" class="connect-logo">
         <h1>Easily Distracted Invoices</h1>
-        <p class="sub">Your invoices live in a <b>private GitHub repo</b> that only you can read. This page holds no data of its own.</p>
+        <p class="sub">Sign in with Google. Your invoices are kept in <b>your own Google Drive</b>, where only you can see them. This page holds no data of its own.</p>
+        ${error ? `<p class="warnbox" role="alert">${esc(error)}</p>` : ''}
+        <button class="btn btn-primary btn-lg" type="button" data-act="google">${GOOGLE_G}Continue with Google</button>
+        <p class="fineprint center" data-role="gstatus">The same sign-in reads your AdSense payments. Nothing else in your Drive is visible to the app.</p>
+        <details class="advanced gh-alt"><summary>Use a GitHub repo instead</summary>
         <ol class="connect-steps">
           <li><b>Make a private repo</b> on GitHub called <code>invoice-data</code> (tick “Add a README”).</li>
           <li><b>Make a key</b> for it: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a> → only that repo → <i>Contents: Read and write</i>. <a href="#" data-act="howto">Step by step</a></li>
           <li><b>Paste it below.</b> It’s remembered in this browser only.</li>
         </ol>
-        ${error ? `<p class="warnbox" role="alert">${esc(error)}</p>` : ''}
         <form class="connect-form" novalidate>
           <div class="grid2">
             <label class="field"><span class="field-label">GitHub username</span><input name="owner" value="${esc(prev.owner || '')}" required autocomplete="username" spellcheck="false" placeholder="your-username"></label>
@@ -49,8 +55,9 @@ function renderConnect(error = '') {
             </div>
           </details>
           <label class="check"><input type="file" accept=".json,application/json" name="starter" class="sr-only" data-role="starter"><span class="link-btn" data-role="starterlabel">${icons.upload} Load a starter or backup file (optional)</span></label>
-          <button class="btn btn-primary btn-lg" type="submit">${icons.cloud}Connect</button>
+          <button class="btn btn-soft btn-lg" type="submit">${icons.cloud}Connect GitHub</button>
         </form>
+        </details>
         <div class="connect-alt">
           <span>or</span>
           <button class="btn btn-ghost" data-act="local">Try it in this browser only</button>
@@ -89,6 +96,32 @@ function renderConnect(error = '') {
       </ol>`,
       actions: [{ label: 'Got it', value: true, kind: 'primary', submit: true }],
     });
+  });
+  loadGis().catch(() => {}); // ready before the click, so the popup isn't blocked
+  app.querySelector('[data-act=google]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const status = app.querySelector('[data-role=gstatus]');
+    btn.disabled = true;
+    status.textContent = 'Waiting for Google…';
+    try {
+      const t = await signIn({ hint: prev.email || '' });
+      status.textContent = 'Looking for your data in Google Drive…';
+      const existing = await findFile();
+      let firstData = starter;
+      if (!existing && !firstData) {
+        firstData = await bringDataOver(prev);
+        if (firstData === undefined) { btn.disabled = false; status.textContent = ''; return; } // cancelled
+      }
+      status.textContent = 'Loading…';
+      const res = await store.connect({ mode: 'drive', email: t.email, fileId: existing || null }, { firstData });
+      if (starter && existing && !res.usedStarter) toast('Your Drive already had data, so the file you picked wasn’t used', { timeout: 7000 });
+      try { sessionStorage.removeItem('edg.pendingImport'); } catch { /* ignore */ }
+      try { localStorage.setItem('edg.lastRepo', JSON.stringify({ ...prev, email: t.email })); } catch { /* ignore */ }
+      start();
+    } catch (err) {
+      store.disconnect();
+      renderConnect(err.message || String(err));
+    }
   });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -132,6 +165,84 @@ function renderConnect(error = '') {
   });
 }
 
+const GOOGLE_G = '<svg viewBox="0 0 48 48" aria-hidden="true" class="g-logo"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
+
+// First Google sign-in with an empty Drive: bring the data across from GitHub or a backup.
+// Returns the data to start with, null to start empty, or undefined if cancelled.
+async function bringDataOver(prev) {
+  let fileData = null;
+  const res = await modal({
+    title: 'Bring your invoices over',
+    wide: true,
+    body: `
+      <p class="modal-text">There’s no data in your Google Drive yet. Where should it come from?</p>
+      <div class="seg move-src" role="radiogroup">
+        <button type="button" role="radio" data-src="github" aria-checked="true">My GitHub repo</button>
+        <button type="button" role="radio" data-src="file" aria-checked="false">A backup file</button>
+        <button type="button" role="radio" data-src="empty" aria-checked="false">Start empty</button>
+      </div>
+      <div data-pane="github">
+        <p class="modal-text small">One last time: the same details you used to connect GitHub. Your repo isn’t changed and stays as a backup.</p>
+        <div class="grid2">
+          <label class="field"><span class="field-label">GitHub username</span><input name="owner" value="${esc(prev.owner || '')}" spellcheck="false" placeholder="your-username"></label>
+          <label class="field"><span class="field-label">Private data repo</span><input name="repo" value="${esc(prev.repo || 'invoice-data')}" spellcheck="false"></label>
+          <label class="field full"><span class="field-label">Access token</span><input name="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…"><small class="field-hint">If it has expired, make a new one: GitHub → Settings → Developer settings → Fine-grained tokens.</small></label>
+        </div>
+      </div>
+      <div data-pane="file" hidden>
+        <label class="btn btn-ghost">${icons.upload}<span data-role="fname">Choose a backup (.json)</span><input type="file" accept=".json,application/json" class="sr-only" data-role="file"></label>
+        <p class="fineprint">Settings → Data → Download backup makes one of these.</p>
+      </div>
+      <div data-pane="empty" hidden><p class="modal-text">You’ll start with no clients or invoices.</p></div>`,
+    actions: [
+      { label: 'Cancel', value: undefined },
+      {
+        label: 'Continue', kind: 'primary', submit: true,
+        validate: (el) => {
+          const src = el.querySelector('[aria-checked=true]').dataset.src;
+          if (src === 'github' && !['owner', 'repo', 'token'].every((n) => el.querySelector(`[name=${n}]`).value.trim())) return 'Fill in your username, repo and token.';
+          if (src === 'file' && !fileData) return 'Choose a backup file first.';
+          return '';
+        },
+        value: (el) => {
+          const src = el.querySelector('[aria-checked=true]').dataset.src;
+          const v = (n) => el.querySelector(`[name=${n}]`).value.trim();
+          return { src, owner: v('owner'), repo: v('repo').replace(/^.*\//, ''), token: v('token') };
+        },
+      },
+    ],
+    onMount: (el) => {
+      el.querySelector('.move-src').addEventListener('click', (ev) => {
+        const b = ev.target.closest('[data-src]');
+        if (!b) return;
+        el.querySelectorAll('[data-src]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+        el.querySelectorAll('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== b.dataset.src; });
+      });
+      el.querySelector('[data-role=file]').addEventListener('change', async (ev) => {
+        const f = ev.target.files[0];
+        if (!f) return;
+        try {
+          fileData = JSON.parse(await f.text());
+          el.querySelector('[data-role=fname]').textContent = f.name;
+        } catch {
+          fileData = null;
+          toast('That file isn’t valid JSON', { type: 'error' });
+        }
+      });
+    },
+  });
+  if (res === undefined || res === null) return undefined;
+  if (res.src === 'empty') return null;
+  if (res.src === 'file') return fileData;
+  const cfg = { owner: res.owner, repo: res.repo, token: res.token, path: prev.path || 'data/ledger.json' };
+  const info = await checkRepo(cfg);
+  cfg.branch = prev.branch || info.defaultBranch || 'main';
+  const got = await loadGitHubFile(cfg);
+  if (!got) throw new Error(`No data file found at ${cfg.path} in ${cfg.owner}/${cfg.repo}.`);
+  toast(`Copied ${got.data.invoices?.length ?? 0} invoices from GitHub`);
+  return got.data;
+}
+
 // ---------- shell ----------
 const NAV = [
   ['#/invoices', 'Invoices', icons.invoice],
@@ -157,11 +268,21 @@ function renderShell() {
     </div>`;
 
   const syncEl = app.querySelector('[data-role=sync]');
+  loadGis().catch(() => {});
+  syncEl.addEventListener('click', async (e) => {
+    if (!e.target.closest('[data-act=resignin]')) return;
+    try {
+      await store.signIn();
+      toast(store.sync.message || 'Signed in');
+    } catch (err) {
+      toast(err.message || String(err), { type: 'error', timeout: 8000 });
+    }
+  });
   store.onSync((s) => {
-    const cls = { saved: 'ok', local: 'ok', saving: 'busy', pending: 'busy', loading: 'busy', offline: 'warn', error: 'bad', conflict: 'bad', idle: '' }[s.state] || '';
-    const label = { saved: 'Synced', local: 'This browser only', saving: 'Saving…', pending: 'Saving…', loading: 'Loading…', offline: 'Offline', error: 'Sync problem', conflict: 'Conflict', idle: '' }[s.state] || '';
+    const cls = { saved: 'ok', local: 'ok', saving: 'busy', pending: 'busy', loading: 'busy', offline: 'warn', signin: 'warn', error: 'bad', conflict: 'bad', idle: '' }[s.state] || '';
+    const label = { saved: 'Synced', local: 'This browser only', saving: 'Saving…', pending: 'Saving…', loading: 'Loading…', offline: 'Offline', signin: 'Not syncing', error: 'Sync problem', conflict: 'Conflict', idle: '' }[s.state] || '';
     syncEl.className = `sync sync-${cls}`;
-    syncEl.innerHTML = `<i></i><span><b>${esc(label)}</b><small>${esc(s.message || '')}</small></span>${s.state === 'error' ? '<a href="#/settings/data">Fix</a>' : ''}`;
+    syncEl.innerHTML = `<i></i><span><b>${esc(label)}</b><small>${esc(s.message || '')}</small></span>${s.state === 'error' ? '<a href="#/settings/data">Fix</a>' : ''}${s.state === 'signin' ? '<button type="button" class="link-btn" data-act="resignin">Sign in</button>' : ''}`;
     syncEl.title = s.message || '';
   });
 }
@@ -236,7 +357,7 @@ window.addEventListener('hashchange', async () => {
 });
 
 window.addEventListener('beforeunload', (e) => {
-  const msg = guard?.() || (store.dirty && store.conn?.mode === 'github' ? 'unsynced' : null);
+  const msg = guard?.() || (store.dirty && store.remote ? 'unsynced' : null);
   if (msg) {
     e.preventDefault();
     e.returnValue = '';
@@ -261,7 +382,7 @@ window.addEventListener('online', () => store.retry());
 setInterval(() => store.retry(), 60000);
 // refresh from GitHub when you come back to the tab (e.g. after editing on your phone)
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && store.conn?.mode === 'github' && !store.dirty && !guard?.()) store.pull().catch(() => {});
+  if (document.visibilityState === 'visible' && store.remote && store.sync.state !== 'signin' && !store.dirty && !guard?.()) store.pull().catch(() => {});
 });
 
 store.onMerged = (clashes, renumbered = []) => {
@@ -290,6 +411,10 @@ async function backfillRates() {
 async function start() {
   renderShell();
   route();
+  try {
+    const flash = sessionStorage.getItem('edg.flash');
+    if (flash) { sessionStorage.removeItem('edg.flash'); toast(flash, { timeout: 9000 }); }
+  } catch { /* ignore */ }
   setTimeout(backfillRates, 1500);
 }
 
@@ -313,6 +438,10 @@ async function boot() {
       if (!editing && !document.querySelector('.modal-wrap')) route();
     });
   } catch (e) {
+    if (e?.kind === 'signin') {
+      renderConnect(e.message);
+      return;
+    }
     if (e?.kind === 'auth' || e?.kind === 'notfound') {
       store.disconnect();
       renderConnect(`${e.message} Sign in again${e.kind === 'auth' ? ' with a fresh token' : ''}.`);

@@ -1,7 +1,14 @@
 // App state: the ledger (settings, clients, invoices), the device connection,
 // and syncing to GitHub with an offline cache in localStorage.
 
-import { loadFile, saveFile, checkRepo, GitHubError } from './github.js';
+import * as github from './github.js';
+import * as gdrive from './gdrive.js';
+import { signIn, currentEmail } from './google.js';
+
+const { checkRepo, GitHubError } = github;
+const BACKENDS = { github, drive: gdrive };
+const PLACE = { github: 'GitHub', drive: 'Google Drive' };
+const isRemote = (conn) => !!conn && (conn.mode === 'github' || conn.mode === 'drive');
 import { clone, round2, todayISO, uid, debounce, splitCampaignMonth } from './util.js';
 import { defaultTaxSettings, normalizeRevenue } from './revenue.js';
 
@@ -403,7 +410,24 @@ class Store {
   }
   repoKey() {
     const c = this.conn;
-    return c && c.mode === 'github' ? `${c.owner}/${c.repo}@${c.branch}:${c.path}` : 'local';
+    if (c?.mode === 'github') return `${c.owner}/${c.repo}@${c.branch}:${c.path}`;
+    if (c?.mode === 'drive') return `drive:${c.email || ''}`;
+    return 'local';
+  }
+  get remote() { return isRemote(this.conn); }
+  get place() { return PLACE[this.conn?.mode] || 'this browser'; }
+  backend() { return BACKENDS[this.conn.mode]; }
+
+  // Google Drive: sign in again (from a click) and catch up.
+  async signIn() {
+    const t = await signIn({ hint: this.conn?.email || currentEmail() });
+    if (this.conn?.mode === 'drive' && this.conn.email && t.email && t.email.toLowerCase() !== this.conn.email.toLowerCase()) {
+      throw new Error(`You signed in as ${t.email}, but this device uses ${this.conn.email}. Sign in with that account, or sign out on this device first.`);
+    }
+    if (this.conn?.mode === 'drive' && !this.conn.email && t.email) { this.conn.email = t.email; setConnection(this.conn); }
+    await this.pushNow();
+    await this.pull();
+    return t;
   }
 
   // Start up. Returns false when the device still needs connecting.
@@ -434,7 +458,7 @@ class Store {
 
   // One pull at a time; later callers share the running one.
   pull(opts) {
-    if (this.conn?.mode !== 'github') return Promise.resolve();
+    if (!this.remote) return Promise.resolve();
     if (!this.pullPromise) {
       this.pullPromise = this.doPull(opts).finally(() => { this.pullPromise = null; });
     }
@@ -443,9 +467,11 @@ class Store {
 
   async doPull({ firstData = null } = {}) {
     if (this.pushPromise) await this.pushPromise.catch(() => {});
-    this.setSync('loading', 'Loading from GitHub…');
+    this.setSync('loading', `Loading from ${this.place}…`);
     try {
-      const remote = await loadFile(this.conn);
+      const hadId = this.conn.fileId;
+      const remote = await this.backend().loadFile(this.conn);
+      if (this.conn.mode === 'drive' && this.conn.fileId !== hadId) setConnection(this.conn);
       if (!remote) {
         // brand-new data file: create it in one go (with the starter if given)
         this.data = firstData ? migrate(firstData) : (this.data || defaultLedger());
@@ -461,7 +487,7 @@ class Store {
       const remoteData = migrate(remote.data);
       if (remote.sha === this.sha) {
         if (this.dirty) await this.pushNow();
-        else this.setSync('saved', 'Synced with GitHub');
+        else this.setSync('saved', `Synced with ${this.place}`);
         return;
       }
       if (this.dirty && this.data) {
@@ -484,7 +510,7 @@ class Store {
       this.dirty = false;
       this.conflictRetries = 0;
       this.persistCache();
-      this.setSync('saved', 'Synced with GitHub');
+      this.setSync('saved', `Synced with ${this.place}`);
       this.emit('remote');
     } catch (e) {
       this.handleError(e);
@@ -493,6 +519,10 @@ class Store {
   }
 
   handleError(e) {
+    if (e?.kind === 'signin') {
+      this.setSync('signin', e.message);
+      return;
+    }
     if (e instanceof GitHubError) {
       if (e.kind === 'network') this.setSync('offline', 'Offline – changes are kept on this device and will sync later');
       else this.setSync('error', e.message);
@@ -518,17 +548,19 @@ class Store {
 
   async doPush(message) {
     if (!this.dirty || !this.data) return;
-    if (this.conn?.mode !== 'github') {
+    if (!this.remote) {
       this.dirty = false;
       this.persistCache();
       this.setSync('local', 'Saved in this browser only');
       return;
     }
-    this.setSync('saving', 'Saving to GitHub…');
+    this.setSync('saving', `Saving to ${this.place}…`);
     let conflict = false;
     try {
       const snapshot = clone(this.data);
-      const { sha } = await saveFile(this.conn, snapshot, this.sha, message);
+      const hadId = this.conn.fileId;
+      const { sha } = await this.backend().saveFile(this.conn, snapshot, this.sha, message);
+      if (this.conn.mode === 'drive' && this.conn.fileId !== hadId) setConnection(this.conn);
       this.sha = sha;
       this.base = snapshot;
       this.conflictRetries = 0;
@@ -539,16 +571,16 @@ class Store {
         this.setSync('pending', 'Unsaved changes…');
         this.scheduleSync();
       } else {
-        this.setSync('saved', 'All changes saved to GitHub');
+        this.setSync('saved', `All changes saved to ${this.place}`);
       }
     } catch (e) {
-      if (e instanceof GitHubError && e.kind === 'conflict') conflict = true;
+      if (e?.kind === 'conflict') conflict = true;
       else this.handleError(e);
     }
     if (conflict) {
       this.conflictRetries++;
       if (this.conflictRetries > 3) {
-        this.setSync('error', 'GitHub keeps rejecting the save. Your changes are safe on this device. Try “Sync now” in a minute.');
+        this.setSync('error', `${this.place} keeps rejecting the save. Your changes are safe on this device. Try “Sync now” in a minute.`);
         this.conflictRetries = 0;
         return;
       }
@@ -560,20 +592,20 @@ class Store {
 
   // Called when the browser comes back online or on a timer.
   retry() {
-    if (this.conn?.mode === 'github' && this.dirty && ['offline', 'error'].includes(this.sync.state)) this.pushNow();
+    if (this.remote && this.dirty && ['offline', 'error'].includes(this.sync.state)) this.pushNow();
   }
 
   // All changes go through here.
   update(mutator) {
     // remember the last-synced version before the first unsynced edit (needed for merging)
-    if (!this.dirty && this.conn?.mode === 'github') this.base = clone(this.data);
+    if (!this.dirty && this.remote) this.base = clone(this.data);
     const draft = this.data;
     mutator(draft);
     draft.updatedAt = new Date().toISOString();
     this.dirty = true;
-    if (this.conn?.mode === 'github') {
+    if (this.remote) {
       this.persistCache();
-      this.setSync('pending', 'Unsaved changes…');
+      if (this.sync.state !== 'signin') this.setSync('pending', 'Unsaved changes…');
       this.scheduleSync();
     } else {
       this.dirty = false;
